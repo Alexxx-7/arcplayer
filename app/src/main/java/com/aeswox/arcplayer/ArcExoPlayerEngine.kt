@@ -3,6 +3,7 @@ package com.aeswox.arcplayer
 import android.content.Context
 import android.graphics.Color
 import android.net.Uri
+import android.os.Handler
 import android.util.TypedValue
 import android.view.TextureView
 import android.view.View
@@ -29,12 +30,19 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.decoder.av1.Dav1dDecoderException
+import androidx.media3.decoder.av1.Dav1dLibrary
+import androidx.media3.decoder.av1.Libdav1dVideoRenderer
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
@@ -47,6 +55,9 @@ import androidx.media3.ui.SubtitleView
 import com.aeswox.arcplayer.playback.FrameRateMatch
 import com.aeswox.arcplayer.playback.TrackChoice
 import com.aeswox.arcplayer.playback.TrackLabels
+import com.aeswox.arcplayer.stream.ParcelFdSource
+import com.aeswox.arcplayer.stream.RandomAccessFileSource
+import com.aeswox.arcplayer.stream.SeekableByteSource
 import com.aeswox.arcplayer.stream.SequentialMkvExtractor
 import com.aeswox.arcplayer.stream.SparseAwareDataSource
 import java.nio.ByteBuffer
@@ -75,17 +86,31 @@ internal object ExoFallbackPolicy {
     fun isStrictUnsupportedError(
         errorCode: Int,
         hasPaintedFirstFrame: Boolean,
-        isWholeFileOnDisk: Boolean
+        isWholeFileOnDisk: Boolean,
+        isDav1dDecoderError: Boolean = false
     ): Boolean {
         if (hasPaintedFirstFrame) return false
         return when (errorCode) {
             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
             PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED -> true
+            PlaybackException.ERROR_CODE_DECODING_FAILED -> isDav1dDecoderError
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> isWholeFileOnDisk
             else -> false
         }
     }
+}
+
+internal object ExoAv1RoutingPolicy {
+    /**
+     * Prefer the in-process libdav1d renderer over MediaCodec for AV1 when libdav1d is loaded
+     * and the device exposes no hardware-accelerated AV1 MediaCodec decoder. Devices with
+     * hardware AV1 decode keep MediaCodecVideoRenderer first.
+     */
+    fun shouldPreferInProcessDav1d(
+        dav1dAvailable: Boolean,
+        av1DecoderHardwareFlags: List<Boolean>
+    ): Boolean = dav1dAvailable && av1DecoderHardwareFlags.none { it }
 }
 
 /**
@@ -186,8 +211,66 @@ class ArcExoPlayerEngine(
         ): AudioSink = DefaultAudioSink.Builder(context)
             .setAudioProcessors(arrayOf<AudioProcessor>(gainProcessor))
             .build()
+
+        override fun buildVideoRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            eventHandler: Handler,
+            eventListener: VideoRendererEventListener,
+            allowedVideoJoiningTimeMs: Long,
+            out: ArrayList<Renderer>
+        ) {
+            super.buildVideoRenderers(
+                context,
+                extensionRendererMode,
+                mediaCodecSelector,
+                enableDecoderFallback,
+                eventHandler,
+                eventListener,
+                allowedVideoJoiningTimeMs,
+                out
+            )
+            // Replace any default-constructed reflection instance with a single tuned instance.
+            out.removeAll { it is Libdav1dVideoRenderer }
+            val dav1dAvailable = Dav1dLibrary.isAvailable()
+            if (!dav1dAvailable) return
+            val av1HwFlags = runCatching {
+                mediaCodecSelector.getDecoderInfos(
+                    MimeTypes.VIDEO_AV1,
+                    /* requiresSecureDecoder = */ false,
+                    /* requiresTunnelingDecoder = */ false
+                ).map { it.hardwareAccelerated }
+            }.getOrDefault(emptyList())
+            val preferDav1d = ExoAv1RoutingPolicy.shouldPreferInProcessDav1d(
+                dav1dAvailable = true,
+                av1DecoderHardwareFlags = av1HwFlags
+            )
+            val dav1dRenderer = Libdav1dVideoRenderer(
+                allowedVideoJoiningTimeMs,
+                eventHandler,
+                eventListener,
+                MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                Libdav1dVideoRenderer.THREAD_COUNT_DECODER_DEFAULT,
+                /* maxFrameDelay = */ 4,
+                /* numInputBuffers = */ 8,
+                /* numOutputBuffers = */ 8,
+                /* useCustomAllocator = */ false
+            )
+            if (preferDav1d) {
+                out.add(0, dav1dRenderer)
+            } else {
+                out.add(dav1dRenderer)
+            }
+            android.util.Log.i(
+                "ArcPlayer",
+                "exo video renderers preferDav1d=$preferDav1d hwAv1=${av1HwFlags.any { it }} count=${out.size}"
+            )
+        }
     }.apply {
         setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        forceEnableMediaCodecAsynchronousQueueing()
     }
 
     private val defaultDataSourceFactory = DefaultDataSource.Factory(appContext)
@@ -205,17 +288,37 @@ class ArcExoPlayerEngine(
     @Volatile
     private var currentMediaPath: String? = null
 
+    @Volatile
+    private var currentMediaUri: Uri? = null
+
+    @Volatile
+    private var usedDav1dForCurrentMedia: Boolean = false
+
+    private fun openCurrentSeekableSource(): SeekableByteSource? {
+        val path = currentMediaPath
+        val uri = currentMediaUri
+        return when {
+            !path.isNullOrBlank() -> RandomAccessFileSource(path)
+            uri != null && uri.scheme == "content" ->
+                appContext.contentResolver.openFileDescriptor(uri, "r")?.let(::ParcelFdSource)
+            else -> null
+        }
+    }
+
     @OptIn(UnstableApi::class)
     private val extractorsFactory = object : ExtractorsFactory {
         private fun wrapSequentialMkv(extractors: Array<Extractor>): Array<Extractor> {
-            if (isWholeFileOnDisk || isSequentialOnlySource?.invoke() != true) return extractors
             return Array(extractors.size) { idx ->
                 val ext = extractors[idx]
                 if (ext is MatroskaExtractor) {
                     SequentialMkvExtractor(
                         delegate = ext,
-                        filePath = { currentMediaPath },
-                        readablePrefixBytes = { onReadablePrefixBytes?.invoke() ?: 0L },
+                        openSource = ::openCurrentSeekableSource,
+                        isWholeFileOnDisk = { isWholeFileOnDisk },
+                        readablePrefixBytes = {
+                            if (isWholeFileOnDisk) Long.MAX_VALUE else onReadablePrefixBytes?.invoke() ?: 0L
+                        },
+                        cachedCueTable = { onCachedCueTable?.invoke() },
                     )
                 } else {
                     ext
@@ -266,7 +369,10 @@ class ArcExoPlayerEngine(
         )
         .setHandleAudioBecomingNoisy(true)
         .build()
-        .also { it.addListener(PlayerEvents()) }
+        .also {
+            it.addListener(PlayerEvents())
+            it.addAnalyticsListener(VideoDecoderTelemetry())
+        }
 
     // ---- Subtitle overlay ----------------------------------------------------
 
@@ -352,6 +458,7 @@ class ArcExoPlayerEngine(
             player.playWhenReady
 
     override fun openMedia(video: VideoItem) {
+        currentMediaUri = video.uri
         currentMediaPath = video.uri.takeIf { it.scheme == "file" }?.path
         cueBuffer.clear()
         lastRenderedCues = emptyList()
@@ -366,6 +473,17 @@ class ArcExoPlayerEngine(
         // The resume point is deliberately not set here: the shared open fires it through seekTo
         // once the player reports itself moving, which for a streamed file aims the download
         // window through the same gate a viewer's own seek takes.
+        if (usedDav1dForCurrentMedia) {
+            usedDav1dForCurrentMedia = false
+            // ANativeWindow_lock binds the TextureView Surface to NATIVE_WINDOW_API_CPU. Stopping
+            // and cycling the TextureView releases ownedSurface so the BufferQueue disconnects cleanly
+            // before a subsequent H.264/HEVC MediaCodec connects NATIVE_WINDOW_API_MEDIA.
+            player.stop()
+            videoSurface?.let { tv ->
+                player.clearVideoTextureView(tv)
+                player.setVideoTextureView(tv)
+            }
+        }
         player.setMediaItem(buildMediaItem(video))
         player.prepare()
         player.play()
@@ -408,6 +526,7 @@ class ArcExoPlayerEngine(
     }
 
     override fun attachTextureView(textureView: TextureView) {
+        if (videoSurface === textureView) return
         videoSurface = textureView
         player.setVideoTextureView(textureView)
     }
@@ -810,11 +929,14 @@ class ArcExoPlayerEngine(
             isPlaying = false
             val isSparseSourceError = !isWholeFileOnDisk &&
                 error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..3999
+            val isDav1dError = generateSequence<Throwable>(error.cause) { it.cause }
+                .any { it is Dav1dDecoderException }
             when {
                 ExoFallbackPolicy.isStrictUnsupportedError(
                     errorCode = error.errorCode,
                     hasPaintedFirstFrame = hasPaintedForLoadedVideo,
-                    isWholeFileOnDisk = isWholeFileOnDisk
+                    isWholeFileOnDisk = isWholeFileOnDisk,
+                    isDav1dDecoderError = isDav1dError
                 ) -> {
                     android.util.Log.w(
                         "ArcPlayer",
@@ -844,9 +966,14 @@ class ArcExoPlayerEngine(
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (videoSize.width <= 0 || videoSize.height <= 0) return
-            // Media3 crops and scales for the surface itself, so the reported size is the shape the
-            // viewer sees — no coded-frame compensation of the kind LibVLC's vout needs.
-            val ratio = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height.toFloat()
+            // DecoderVideoRenderer reports pixelWidthHeightRatio = 1.0f even for anamorphic streams,
+            // so fall back to the active track format's SAR when available.
+            val par = if (videoSize.pixelWidthHeightRatio != 1f && videoSize.pixelWidthHeightRatio > 0f) {
+                videoSize.pixelWidthHeightRatio
+            } else {
+                player.videoFormat?.pixelWidthHeightRatio?.takeIf { it > 0f } ?: 1f
+            }
+            val ratio = videoSize.width * par / videoSize.height.toFloat()
             if (ratio in 0.25f..4.0f) {
                 videoAspectRatio = ratio
                 videoVerticalCompensation = 1f
@@ -871,6 +998,36 @@ class ArcExoPlayerEngine(
         override fun onCues(cueGroup: CueGroup) {
             rememberCues(cueGroup)
             tickSubtitleOverlay()
+        }
+    }
+
+    private inner class VideoDecoderTelemetry : AnalyticsListener {
+        override fun onVideoDecoderInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long
+        ) {
+            if (decoderName.equals("libdav1d", ignoreCase = true)) {
+                usedDav1dForCurrentMedia = true
+            }
+            android.util.Log.i(
+                "ArcPlayer",
+                "exo video decoder=$decoderName initMs=$initializationDurationMs video=${currentVideo?.id}"
+            )
+        }
+
+        override fun onDroppedVideoFrames(
+            eventTime: AnalyticsListener.EventTime,
+            droppedFrames: Int,
+            elapsedMs: Long
+        ) {
+            if (droppedFrames > 0) {
+                android.util.Log.w(
+                    "ArcPlayer",
+                    "exo droppedVideoFrames=$droppedFrames elapsedMs=$elapsedMs video=${currentVideo?.id}"
+                )
+            }
         }
     }
 

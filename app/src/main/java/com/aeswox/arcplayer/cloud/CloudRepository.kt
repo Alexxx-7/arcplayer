@@ -239,6 +239,11 @@ class CloudRepository(
      */
     private val cueTables = ConcurrentHashMap<Int, MkvSeekIndex.CueTable>()
     private val sequentialOnlyFiles = ConcurrentHashMap.newKeySet<Int>()
+    private val sequentialWholeRequested = ConcurrentHashMap.newKeySet<Int>()
+
+    /** Returns an already-parsed usable [MkvSeekIndex.CueTable] for [video], if cached. */
+    fun cachedCueTableFor(video: CloudVideoItem): MkvSeekIndex.CueTable? =
+        cueTables[video.fileId].ifUsable()
 
     /**
      * Whether TDLib forced this cloud file onto sequential-from-0 download (for example a CDN file
@@ -249,8 +254,8 @@ class CloudRepository(
             sequentialOnlyFiles.contains(video.fileId)
 
     /**
-     * Refreshes contiguous downloaded prefix facts for a sequential-only CDN file, and nudges TDLib
-     * from offset 0 only if no transfer is active or completed yet.
+     * Refreshes contiguous downloaded prefix facts for a sequential-only CDN file, and ensures
+     * TDLib upgrades any bounded opening window to an unlimited sequential download from offset 0.
      */
     suspend fun refreshSequentialPrefix(video: CloudVideoItem): Long {
         if (DemoCatalog.isDemo(video) || _progress.value[video.fileId]?.isComplete == true) {
@@ -259,7 +264,9 @@ class CloudRepository(
         val facts = pollFacts(video.fileId)
         if (facts != null) {
             publishProgress(video.fileId, facts)
-            if (!facts.isDownloadingActive && !facts.isDownloadingCompleted) {
+            if (!facts.isDownloadingCompleted &&
+                (sequentialWholeRequested.add(video.fileId) || !facts.isDownloadingActive)
+            ) {
                 cappedCall(TdApi.DownloadFile(video.fileId, PRIORITY, 0L, 0L, false))
             }
         }
@@ -1864,7 +1871,7 @@ class CloudRepository(
      * the main thread still inside the parser.
      */
     private suspend fun readCueTable(video: CloudVideoItem, path: String): MkvSeekIndex.CueTable? {
-        val layout = withContext(Dispatchers.IO) {
+        var layout = withContext(Dispatchers.IO) {
             RandomAccessFile(path, "r").use { file ->
                 val head = ByteArray(file.length().coerceAtMost(HEAD_READ_BYTES).toInt())
                 file.readFully(head)
@@ -1877,6 +1884,25 @@ class CloudRepository(
         if (layout == null) {
             Log.i(TAG, "no readable header in file ${video.fileId} yet")
             return null
+        }
+        if (!layout.hasDirectCues && layout.hasSecondarySeekHead) {
+            val secOffset = layout.secondarySeekHeadOffset
+            if (secOffset !in 0L until video.sizeBytes) {
+                Log.i(TAG, "secondary seekHead $secOffset is not inside ${video.sizeBytes} for file ${video.fileId}")
+                return null
+            }
+            val shLength = minOf(SECONDARY_SEEK_HEAD_READ_BYTES, video.sizeBytes - secOffset).toInt()
+            if (!awaitExactWindow(video, secOffset, shLength.toLong(), "secondary seek head")) return null
+            val shBuf = withContext(Dispatchers.IO) {
+                RandomAccessFile(path, "r").use { file ->
+                    file.seek(secOffset)
+                    ByteArray(shLength).also { file.readFully(it) }
+                }
+            }
+            layout = MkvSeekIndex.readCuesOffsetFromSeekHead(shBuf, layout) ?: run {
+                Log.i(TAG, "no cues entry in secondary seekHead at $secOffset for file ${video.fileId}")
+                return null
+            }
         }
         if (layout.cuesOffset !in 0L until video.sizeBytes) {
             Log.i(TAG, "cue offset ${layout.cuesOffset} is not inside ${video.sizeBytes} for file ${video.fileId}")
@@ -2241,6 +2267,7 @@ class CloudRepository(
         knownSpans.remove(fileId)
         cueTables.remove(fileId)
         sequentialOnlyFiles.remove(fileId)
+        sequentialWholeRequested.remove(fileId)
         inUse.remove(fileId)
         _progress.value = _progress.value - fileId
         Log.i(TAG, "forget title=${video.title} file=$fileId deleted=$deleted")
@@ -3424,6 +3451,9 @@ class CloudRepository(
 
         /** Enough of a Matroska header to read the seek head and the timecode scale out of. */
         const val HEAD_READ_BYTES = 64L * 1024
+
+        /** Secondary SeekHead at EOF (e.g., mkvmerge chained SeekHead) is a few hundred bytes. */
+        const val SECONDARY_SEEK_HEAD_READ_BYTES = 64L * 1024
 
         const val MP4_BOX_HEADER_BYTES = 16
         const val MAX_MP4_BOX_PROBES = 8

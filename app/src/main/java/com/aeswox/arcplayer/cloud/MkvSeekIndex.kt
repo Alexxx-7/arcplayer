@@ -20,7 +20,15 @@ import java.io.ByteArrayOutputStream
 object MkvSeekIndex {
 
     /** Where the pieces of the index live, as read out of the file's first few kilobytes. */
-    data class Layout(val segmentDataStart: Long, val cuesOffset: Long, val timecodeScaleNs: Long)
+    data class Layout(
+        val segmentDataStart: Long,
+        val cuesOffset: Long,
+        val timecodeScaleNs: Long,
+        val secondarySeekHeadOffset: Long = -1L,
+    ) {
+        val hasDirectCues: Boolean get() = cuesOffset >= 0L
+        val hasSecondarySeekHead: Boolean get() = secondarySeekHeadOffset >= 0L
+    }
 
     /**
      * Timecodes and the byte each one starts a cluster at, both ascending.
@@ -70,59 +78,102 @@ object MkvSeekIndex {
 
         var timecodeScaleNs = DEFAULT_TIMECODE_SCALE_NS
         var cuesRelative = -1L
+        var secondarySeekHeadRelative = -1L
         var child = readElement(head, segmentDataStart, headLength)
         while (child != null) {
             when {
-                child.id == SEEK_HEAD ->
-                    cuesRelative = readCuesOffset(head, child, headLength) ?: cuesRelative
+                child.id == SEEK_HEAD -> {
+                    val (cues, secSeekHead) = readSeekHeadOffsets(head, child, headLength)
+                    if (cues >= 0L && cuesRelative < 0L) cuesRelative = cues
+                    if (secSeekHead >= 0L && secondarySeekHeadRelative < 0L) secondarySeekHeadRelative = secSeekHead
+                }
 
                 child.id == INFO ->
                     timecodeScaleNs = readTimecodeScale(head, child, headLength) ?: timecodeScaleNs
 
                 // The first cluster ends the metadata; anything still missing after it is missing.
-                child.id == CLUSTER -> return layoutOf(segmentDataStart.toLong(), cuesRelative, timecodeScaleNs)
+                child.id == CLUSTER ->
+                    return layoutOf(
+                        segmentDataStart.toLong(),
+                        cuesRelative,
+                        timecodeScaleNs,
+                        secondarySeekHeadRelative,
+                    )
             }
             val next = nextOf(child, headLength)
             if (next <= child.dataStart) break
             child = readElement(head, next, headLength)
         }
-        return layoutOf(segmentDataStart.toLong(), cuesRelative, timecodeScaleNs)
+        return layoutOf(
+            segmentDataStart.toLong(),
+            cuesRelative,
+            timecodeScaleNs,
+            secondarySeekHeadRelative,
+        )
     }
 
-    private fun layoutOf(segmentDataStart: Long, cuesRelative: Long, timecodeScaleNs: Long): Layout? =
-        if (cuesRelative < 0L) null else Layout(segmentDataStart, segmentDataStart + cuesRelative, timecodeScaleNs)
+    /**
+     * Parses a secondary [SEEK_HEAD] element (typically chained near EOF by `mkvmerge`) to
+     * resolve [Layout.cuesOffset] when the opening SeekHead only pointed to this element.
+     */
+    fun readCuesOffsetFromSeekHead(seekHeadBytes: ByteArray, layout: Layout): Layout? {
+        val element = readElement(seekHeadBytes, 0, seekHeadBytes.size) ?: return null
+        if (element.id != SEEK_HEAD) return null
+        val (cuesRelative, _) = readSeekHeadOffsets(seekHeadBytes, element, seekHeadBytes.size)
+        if (cuesRelative < 0L) return null
+        return layout.copy(cuesOffset = layout.segmentDataStart + cuesRelative)
+    }
 
-    private fun readCuesOffset(head: ByteArray, seekHead: Element, headLength: Int): Long? {
+    private fun layoutOf(
+        segmentDataStart: Long,
+        cuesRelative: Long,
+        timecodeScaleNs: Long,
+        secondarySeekHeadRelative: Long = -1L,
+    ): Layout? = when {
+        cuesRelative >= 0L -> Layout(segmentDataStart, segmentDataStart + cuesRelative, timecodeScaleNs, -1L)
+        secondarySeekHeadRelative >= 0L ->
+            Layout(segmentDataStart, -1L, timecodeScaleNs, segmentDataStart + secondarySeekHeadRelative)
+        else -> null
+    }
+
+    private fun readSeekHeadOffsets(head: ByteArray, seekHead: Element, headLength: Int): Pair<Long, Long> {
         val end = endOf(seekHead, headLength)
         var entry = readElement(head, seekHead.dataStart, end)
+        var cuesPos = -1L
+        var seekHeadPos = -1L
         while (entry != null) {
             if (entry.id == SEEK) {
-                readSeekPosition(head, entry, end)?.let { return it }
+                val (targetId, pos) = readSeekEntry(head, entry, end)
+                when {
+                    targetId == CUES && pos >= 0L && cuesPos < 0L -> cuesPos = pos
+                    targetId == SEEK_HEAD && pos >= 0L && seekHeadPos < 0L -> seekHeadPos = pos
+                }
             }
             val next = nextOf(entry, end)
             if (next <= entry.dataStart) break
             entry = readElement(head, next, end)
         }
-        return null
+        return cuesPos to seekHeadPos
     }
 
     /** One seek entry: which element it points at, and where. */
-    private fun readSeekPosition(head: ByteArray, seek: Element, end: Int): Long? {
+    private fun readSeekEntry(head: ByteArray, seek: Element, end: Int): Pair<Long, Long> {
         var child = readElement(head, seek.dataStart, end)
         var pointsAt = -1L
+        var position = -1L
         while (child != null) {
-            when {
-                child.id == SEEK_ID ->
+            when (child.id) {
+                SEEK_ID ->
                     pointsAt = if (child.size == 4L) readUInt(head, child.dataStart, 4) else -1L
 
-                child.id == SEEK_POSITION && pointsAt == CUES ->
-                    return readUInt(head, child.dataStart, child.size.toInt())
+                SEEK_POSITION ->
+                    position = readUInt(head, child.dataStart, child.size.toInt())
             }
             val next = nextOf(child, end)
             if (next <= child.dataStart) break
             child = readElement(head, next, end)
         }
-        return null
+        return pointsAt to position
     }
 
     private fun readTimecodeScale(head: ByteArray, info: Element, headLength: Int): Long? {

@@ -149,6 +149,10 @@ abstract class ArcPlayerEngine protected constructor(
     @Volatile
     var onReadablePrefixBytes: (() -> Long)? = null
 
+    /** Cached MKV cue table resolved by the cloud repository, if already fetched. */
+    @Volatile
+    var onCachedCueTable: (() -> com.aeswox.arcplayer.cloud.MkvSeekIndex.CueTable?)? = null
+
     protected val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     protected var bufferedSeek: Job? = null
 

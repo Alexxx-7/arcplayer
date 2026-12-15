@@ -1,5 +1,6 @@
 package com.aeswox.arcplayer.stream
 
+import android.os.ParcelFileDescriptor
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -7,19 +8,79 @@ import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.SeekPoint
+import com.aeswox.arcplayer.cloud.MkvSeekIndex
+import java.io.Closeable
+import java.io.EOFException
+import java.io.FileInputStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import kotlin.math.abs
 
 /**
- * Wraps [delegate] (expected to be a `MatroskaExtractor` running with `FLAG_DISABLE_SEEK_FOR_CUES`)
- * and replaces any `SeekMap.Unseekable` emission with [ClusterScanningSeekMap] so CDN/sequential
- * MKV streams support Continue Watching resume and seeking anywhere within already-downloaded bytes.
+ * Random-access byte reader abstraction used so MKV SeekHead / Cues / Cluster scanning works
+ * uniformly across local `file://` paths ([RandomAccessFileSource]) and SAF / MediaStore
+ * `content://` downloads ([ParcelFdSource]).
+ */
+interface SeekableByteSource : Closeable {
+    val length: Long
+    fun readFully(position: Long, buffer: ByteArray, offset: Int = 0, count: Int = buffer.size)
+}
+
+internal class RandomAccessFileSource(path: String) : SeekableByteSource {
+    private val raf = RandomAccessFile(path, "r")
+
+    override val length: Long
+        get() = raf.length()
+
+    override fun readFully(position: Long, buffer: ByteArray, offset: Int, count: Int) {
+        raf.seek(position)
+        raf.readFully(buffer, offset, count)
+    }
+
+    override fun close() {
+        raf.close()
+    }
+}
+
+internal class ParcelFdSource(private val pfd: ParcelFileDescriptor) : SeekableByteSource {
+    private val stream = FileInputStream(pfd.fileDescriptor)
+    private val channel = stream.channel
+
+    override val length: Long
+        get() = channel.size()
+
+    override fun readFully(position: Long, buffer: ByteArray, offset: Int, count: Int) {
+        val buf = ByteBuffer.wrap(buffer, offset, count)
+        var pos = position
+        while (buf.hasRemaining()) {
+            val n = channel.read(buf, pos)
+            if (n < 0) throw EOFException("Unexpected EOF at $pos")
+            pos += n
+        }
+    }
+
+    override fun close() {
+        try {
+            runCatching { stream.close() }
+        } finally {
+            runCatching { pfd.close() }
+        }
+    }
+}
+
+/**
+ * Wraps [delegate] (expected to be a `MatroskaExtractor`) and replaces any `SeekMap.Unseekable`
+ * emission — such as mkvmerge chained-SeekHead MKVs whose EOF SeekHead Media3 ignores, or
+ * sequential-only CDN streams — with either [CueTableSeekMap] (when full Cues are available) or
+ * [ClusterScanningSeekMap].
  */
 @OptIn(UnstableApi::class)
 class SequentialMkvExtractor(
     private val delegate: Extractor,
-    private val filePath: () -> String?,
+    private val openSource: () -> SeekableByteSource?,
+    private val isWholeFileOnDisk: () -> Boolean,
     private val readablePrefixBytes: () -> Long,
+    private val cachedCueTable: () -> MkvSeekIndex.CueTable? = { null },
 ) : Extractor by delegate {
 
     override fun init(output: ExtractorOutput) {
@@ -29,11 +90,25 @@ class SequentialMkvExtractor(
                     seekMap.durationUs > 0L &&
                     seekMap.durationUs != C.TIME_UNSET
                 ) {
-                    ClusterScanningSeekMap(
-                        filePath = filePath,
-                        durationUs = seekMap.durationUs,
-                        readablePrefixBytes = readablePrefixBytes,
-                    )
+                    val cueTable = cachedCueTable()?.takeIf { !it.isEmpty }
+                        ?: if (isWholeFileOnDisk()) {
+                            runCatching { openSource()?.use { readCuesFromCompleteSource(it) } }
+                                .getOrNull()
+                                ?.takeIf { !it.isEmpty }
+                        } else {
+                            null
+                        }
+                    if (cueTable != null) {
+                        CueTableSeekMap(seekMap.durationUs, cueTable)
+                    } else {
+                        ClusterScanningSeekMap(
+                            openSource = openSource,
+                            durationUs = seekMap.durationUs,
+                            readablePrefixBytes = {
+                                if (isWholeFileOnDisk()) Long.MAX_VALUE else readablePrefixBytes()
+                            },
+                        )
+                    }
                 } else {
                     seekMap
                 }
@@ -42,6 +117,81 @@ class SequentialMkvExtractor(
         }
         delegate.init(wrapped)
     }
+}
+
+/**
+ * [SeekMap] backed by a parsed Matroska [MkvSeekIndex.CueTable], providing exact keyframe-cluster
+ * seeks even when Media3's own `MatroskaExtractor` failed to follow a chained `SeekHead`.
+ */
+@OptIn(UnstableApi::class)
+internal class CueTableSeekMap(
+    private val durationUs: Long,
+    private val cueTable: MkvSeekIndex.CueTable,
+) : SeekMap {
+
+    override fun isSeekable(): Boolean = !cueTable.isEmpty
+
+    override fun getDurationUs(): Long = durationUs
+
+    override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
+        if (cueTable.isEmpty || durationUs <= 0L) {
+            return SeekMap.SeekPoints(SeekPoint.START)
+        }
+        val targetMs = timeUs.coerceIn(0L, durationUs) / 1_000L
+        val times = cueTable.timesMs
+        val offsets = cueTable.clusterBytes
+        if (targetMs <= times[0]) {
+            return SeekMap.SeekPoints(SeekPoint(times[0] * 1_000L, offsets[0]))
+        }
+        val last = times.size - 1
+        if (targetMs >= times[last]) {
+            return SeekMap.SeekPoints(SeekPoint(times[last] * 1_000L, offsets[last]))
+        }
+        var low = 0
+        var high = last
+        while (low + 1 < high) {
+            val mid = (low + high) / 2
+            if (times[mid] <= targetMs) low = mid else high = mid
+        }
+        val first = SeekPoint(times[low] * 1_000L, offsets[low])
+        return if (times[low] < targetMs && low + 1 < times.size) {
+            val second = SeekPoint(times[low + 1] * 1_000L, offsets[low + 1])
+            SeekMap.SeekPoints(first, second)
+        } else {
+            SeekMap.SeekPoints(first)
+        }
+    }
+}
+
+/**
+ * Reads Cues directly from a complete MKV source on disk, following a secondary chained `SeekHead`
+ * near EOF when the opening `SeekHead` omits direct `Cues`.
+ */
+internal fun readCuesFromCompleteSource(source: SeekableByteSource): MkvSeekIndex.CueTable? {
+    val totalLength = source.length
+    if (totalLength <= 64L) return null
+    val headSize = minOf(COMPLETE_HEAD_READ_BYTES, totalLength).toInt()
+    val head = ByteArray(headSize)
+    source.readFully(0L, head, 0, headSize)
+
+    var layout = MkvSeekIndex.readLayout(head, headSize) ?: return null
+    if (!layout.hasDirectCues && layout.hasSecondarySeekHead) {
+        val secOffset = layout.secondarySeekHeadOffset
+        if (secOffset !in 0L until totalLength) return null
+        val shSize = minOf(SECONDARY_SEEK_HEAD_MAX_BYTES, totalLength - secOffset).toInt()
+        if (shSize <= 0) return null
+        val shBuf = ByteArray(shSize)
+        source.readFully(secOffset, shBuf, 0, shSize)
+        layout = MkvSeekIndex.readCuesOffsetFromSeekHead(shBuf, layout) ?: return null
+    }
+
+    val cuesOffset = layout.cuesOffset
+    if (cuesOffset !in 0L until totalLength) return null
+    val cuesSize = minOf(MAX_CUES_READ_BYTES, totalLength - cuesOffset).toInt()
+    if (cuesSize <= 0) return null
+    val cuesBuf = ByteArray(cuesSize)
+    source.readFully(cuesOffset, cuesBuf, 0, cuesSize)
+    return MkvSeekIndex.readCueTable(cuesBuf, layout)
 }
 
 internal data class MkvHeaderScan(
@@ -60,7 +210,7 @@ internal data class ClusterHit(
  */
 @OptIn(UnstableApi::class)
 internal class ClusterScanningSeekMap(
-    private val filePath: () -> String?,
+    private val openSource: () -> SeekableByteSource?,
     private val durationUs: Long,
     private val readablePrefixBytes: () -> Long,
 ) : SeekMap {
@@ -74,18 +224,18 @@ internal class ClusterScanningSeekMap(
 
     override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
         val clampedTargetUs = timeUs.coerceIn(0L, durationUs.coerceAtLeast(1L))
-        val path = filePath() ?: return SeekMap.SeekPoints(SeekPoint.START)
         val prefixLimit = readablePrefixBytes().coerceAtLeast(0L)
         if (prefixLimit <= 64L || durationUs <= 0L) {
             return SeekMap.SeekPoints(SeekPoint.START)
         }
 
         val hit = runCatching {
-            RandomAccessFile(path, "r").use { raf ->
-                val readableEnd = minOf(prefixLimit, raf.length())
+            openSource()?.use { source ->
+                val totalLength = source.length
+                val readableEnd = minOf(prefixLimit, totalLength)
                 if (readableEnd <= 64L) return@use null
 
-                val header = ensureHeaderScanned(raf, readableEnd)
+                val header = ensureHeaderScanned(source, readableEnd)
                     ?: return@use null
                 val firstCluster = header.firstClusterOffset
                 if (firstCluster < 0L || readableEnd <= firstCluster + 16L) {
@@ -93,14 +243,14 @@ internal class ClusterScanningSeekMap(
                 }
 
                 if (clampedTargetUs <= 0L) {
-                    val atStart = parseClusterAt(raf, firstCluster, readableEnd, header.timecodeScaleNs, durationUs)
+                    val atStart = parseClusterAt(source, firstCluster, readableEnd, header.timecodeScaleNs, durationUs)
                         ?: ClusterHit(firstCluster, 0L)
                     return@use atStart
                 }
 
-                val fileLength = raf.length().coerceAtLeast(readableEnd)
+                val fileLength = totalLength.coerceAtLeast(readableEnd)
                 resolveCluster(
-                    raf = raf,
+                    source = source,
                     targetUs = clampedTargetUs,
                     durationUs = durationUs,
                     firstClusterOffset = firstCluster,
@@ -118,16 +268,16 @@ internal class ClusterScanningSeekMap(
         }
     }
 
-    private fun ensureHeaderScanned(raf: RandomAccessFile, readableEnd: Long): MkvHeaderScan? {
+    private fun ensureHeaderScanned(source: SeekableByteSource, readableEnd: Long): MkvHeaderScan? {
         cachedHeader?.let { return it }
         val scanLimit = minOf(MAX_HEADER_SCAN_BYTES, readableEnd)
-        val parsed = scanMkvHeaderUntilCluster(raf, scanLimit) ?: return null
+        val parsed = scanMkvHeaderUntilCluster(source, scanLimit) ?: return null
         cachedHeader = parsed
         return parsed
     }
 
     private fun resolveCluster(
-        raf: RandomAccessFile,
+        source: SeekableByteSource,
         targetUs: Long,
         durationUs: Long,
         firstClusterOffset: Long,
@@ -136,7 +286,7 @@ internal class ClusterScanningSeekMap(
         timecodeScaleNs: Long,
     ): ClusterHit {
         var bestBefore: ClusterHit? = parseClusterAt(
-            raf = raf,
+            source = source,
             offset = firstClusterOffset,
             maxOffset = readableEnd,
             timecodeScaleNs = timecodeScaleNs,
@@ -156,7 +306,7 @@ internal class ClusterScanningSeekMap(
         var probe = initialEstimate
         repeat(MAX_PROBE_ITERATIONS) { step ->
             val hit = findClusterNear(
-                raf = raf,
+                source = source,
                 probeOffset = probe,
                 minOffset = lowByte,
                 maxOffset = minOf(highByte, readableEnd),
@@ -164,7 +314,7 @@ internal class ClusterScanningSeekMap(
                 timecodeScaleNs = timecodeScaleNs,
                 durationUs = durationUs,
             ) ?: findClusterNear(
-                raf = raf,
+                source = source,
                 probeOffset = probe,
                 minOffset = firstClusterOffset,
                 maxOffset = readableEnd,
@@ -231,6 +381,16 @@ internal class ClusterScanningSeekMap(
         private const val TAIL_SCAN_MARGIN_BYTES = 1L * 1024L * 1024L
         private const val MAX_PROBE_ITERATIONS = 4
         private const val TARGET_TOLERANCE_US = 2_000_000L
+
+        operator fun invoke(
+            filePath: () -> String?,
+            durationUs: Long,
+            readablePrefixBytes: () -> Long,
+        ): ClusterScanningSeekMap = ClusterScanningSeekMap(
+            openSource = { filePath()?.let(::RandomAccessFileSource) },
+            durationUs = durationUs,
+            readablePrefixBytes = readablePrefixBytes,
+        )
     }
 }
 
@@ -249,6 +409,10 @@ private const val DEFAULT_TIMECODE_SCALE_NS = 1_000_000L
 private const val MAX_CLUSTER_BYTES = 128L * 1024L * 1024L
 private const val CHUNK_BYTES = 128 * 1024
 
+private const val COMPLETE_HEAD_READ_BYTES = 256L * 1024L
+private const val SECONDARY_SEEK_HEAD_MAX_BYTES = 64L * 1024L
+private const val MAX_CUES_READ_BYTES = 4L * 1024L * 1024L
+
 private class EbmlElement(
     val id: Long,
     val size: Long,
@@ -256,14 +420,13 @@ private class EbmlElement(
     val dataStart: Int,
 )
 
-internal fun scanMkvHeaderUntilCluster(raf: RandomAccessFile, readableLimit: Long): MkvHeaderScan? {
+internal fun scanMkvHeaderUntilCluster(source: SeekableByteSource, readableLimit: Long): MkvHeaderScan? {
     if (readableLimit < 16L) return null
     val headerBuf = ByteArray(32)
     fun readElementAt(offset: Long): Pair<EbmlElement, Long>? {
         val avail = (readableLimit - offset).toInt().coerceAtMost(headerBuf.size)
         if (avail < 2) return null
-        raf.seek(offset)
-        raf.readFully(headerBuf, 0, avail)
+        source.readFully(offset, headerBuf, 0, avail)
         val elem = readEbmlElement(headerBuf, 0, avail) ?: return null
         return elem to (offset + elem.dataStart)
     }
@@ -284,8 +447,7 @@ internal fun scanMkvHeaderUntilCluster(raf: RandomAccessFile, readableLimit: Lon
             INFO_ID -> {
                 if (!child.isUnknownSize && child.size in 1L..262_144L && childDataStart + child.size <= readableLimit) {
                     val infoBytes = ByteArray(child.size.toInt())
-                    raf.seek(childDataStart)
-                    raf.readFully(infoBytes)
+                    source.readFully(childDataStart, infoBytes, 0, infoBytes.size)
                     var infoPos = 0
                     while (infoPos < infoBytes.size) {
                         val infoChild = readEbmlElement(infoBytes, infoPos, infoBytes.size) ?: break
@@ -347,7 +509,7 @@ internal fun parseMkvHeaderInfo(head: ByteArray, limit: Int = head.size): MkvHea
 }
 
 internal fun findClusterNear(
-    raf: RandomAccessFile,
+    source: SeekableByteSource,
     probeOffset: Long,
     minOffset: Long,
     maxOffset: Long,
@@ -361,7 +523,7 @@ internal fun findClusterNear(
 
     // Search forward from probe first, then backward if nothing landed ahead of probe.
     val forward = scanRangeForCluster(
-        raf = raf,
+        source = source,
         rangeStart = maxOf(minOffset, probeOffset - 32_768L),
         rangeEnd = end,
         preferClosestTo = probeOffset,
@@ -373,7 +535,7 @@ internal fun findClusterNear(
 
     if (probeOffset > start) {
         return scanRangeForCluster(
-            raf = raf,
+            source = source,
             rangeStart = start,
             rangeEnd = minOf(maxOffset, probeOffset + 32_768L),
             preferClosestTo = probeOffset,
@@ -386,7 +548,7 @@ internal fun findClusterNear(
 }
 
 private fun scanRangeForCluster(
-    raf: RandomAccessFile,
+    source: SeekableByteSource,
     rangeStart: Long,
     rangeEnd: Long,
     preferClosestTo: Long,
@@ -401,8 +563,7 @@ private fun scanRangeForCluster(
     var cursor = rangeStart
     while (cursor < rangeEnd - 8L) {
         val toRead = minOf(CHUNK_BYTES.toLong(), rangeEnd - cursor).toInt()
-        raf.seek(cursor)
-        raf.readFully(buffer, 0, toRead)
+        source.readFully(cursor, buffer, 0, toRead)
         for (i in 0..(toRead - 4)) {
             if (buffer[i] == 0x1F.toByte() &&
                 buffer[i + 1] == 0x43.toByte() &&
@@ -410,7 +571,7 @@ private fun scanRangeForCluster(
                 buffer[i + 3] == 0x75.toByte()
             ) {
                 val candidateOffset = cursor + i
-                val hit = parseClusterAt(raf, candidateOffset, maxOffset, timecodeScaleNs, durationUs)
+                val hit = parseClusterAt(source, candidateOffset, maxOffset, timecodeScaleNs, durationUs)
                 if (hit != null) {
                     val dist = abs(candidateOffset - preferClosestTo)
                     if (dist < bestDist) {
@@ -428,7 +589,7 @@ private fun scanRangeForCluster(
 }
 
 internal fun parseClusterAt(
-    raf: RandomAccessFile,
+    source: SeekableByteSource,
     offset: Long,
     maxOffset: Long,
     timecodeScaleNs: Long,
@@ -437,8 +598,7 @@ internal fun parseClusterAt(
     if (offset < 0L || maxOffset - offset < 10L) return null
     val headLen = minOf(64L, maxOffset - offset).toInt()
     val buf = ByteArray(headLen)
-    raf.seek(offset)
-    raf.readFully(buf)
+    source.readFully(offset, buf, 0, headLen)
 
     val cluster = readEbmlElement(buf, 0, headLen) ?: return null
     if (cluster.id != CLUSTER_ID) return null

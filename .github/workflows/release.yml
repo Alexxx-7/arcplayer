@@ -144,7 +144,7 @@ jobs:
             const actual = [...new Set(entries.filter(x => x.startsWith('lib/')).map(x => x.split('/')[1]))].sort();
             const expected = abi === 'universal' ? ['arm64-v8a', 'x86_64'] : [abi];
             if (actual.join(',') !== expected.join(',')) throw new Error(`Unexpected architectures in ${abi}.`);
-            for (const arch of expected) for (const lib of ['libvlc.so', 'libvlcjni.so', 'libtdjni.so']) {
+            for (const arch of expected) for (const lib of ['libvlc.so', 'libvlcjni.so', 'libtdjni.so', 'libdav1dJNI.so']) {
               if (!entries.includes(`lib/${arch}/${lib}`)) throw new Error(`Missing ${arch}/${lib}.`);
             }
             const dex = Buffer.concat(entries.filter(x => /^classes\d*\.dex$/.test(x)).map(x =>

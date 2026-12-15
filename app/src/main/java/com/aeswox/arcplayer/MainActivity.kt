@@ -12383,12 +12383,14 @@ internal fun HeroVideoPlayerScreen(
             engine.onAwaitReadableBytes = null
             engine.isSequentialOnlySource = null
             engine.onReadablePrefixBytes = null
+            engine.onCachedCueTable = null
             onDispose {
                 engine.onStreamPosition = null
                 engine.onCloudSeek = null
                 engine.onAwaitReadableBytes = null
                 engine.isSequentialOnlySource = null
                 engine.onReadablePrefixBytes = null
+                engine.onCachedCueTable = null
             }
         } else {
             // One collector that always picks up the newest position. A drag reports a tick per frame,
@@ -12432,28 +12434,27 @@ internal fun HeroVideoPlayerScreen(
                 if (repository.isSequentialOnly(source)) {
                     val targetBytes = CloudWindowPlanner.readPositionBytes(positionMs, durationMs, source.sizeBytes)
                     val roomAhead = minOf(
-                        CloudWindowPlanner.LOW_WATER_BYTES,
+                        4L * 1024L * 1024L,
                         (source.sizeBytes - targetBytes).coerceAtLeast(0L)
                     )
+                    fun seekableMsFor(bytes: Long): Long {
+                        if (source.sizeBytes <= 0L) return 0L
+                        val eofComplete = bytes >= source.sizeBytes
+                        val usableBytes = if (eofComplete) bytes else (bytes - roomAhead).coerceAtLeast(0L)
+                        return (durationMs * usableBytes / source.sizeBytes).coerceIn(0L, durationMs)
+                    }
                     val cached = repository.refreshSequentialPrefix(source)
                     if (cached >= targetBytes + roomAhead || (source.sizeBytes > 0L && cached >= source.sizeBytes)) {
                         return@gate true
                     }
-                    val cachedMs = if (source.sizeBytes > 0L) {
-                        (durationMs * cached / source.sizeBytes).coerceIn(0L, durationMs)
-                    } else {
-                        0L
-                    }
-                    gestureHudText = "Caching sequentially — seekable up to ${formatDuration(cachedMs)} so far"
+                    gestureHudText = "Caching sequentially — seekable up to ${formatDuration(seekableMsFor(cached))} so far"
                     // Poll gently instead of issuing CancelDownloadFile/redirect on CDN sequential streams.
                     delay(1_000L)
                     val refreshed = repository.refreshSequentialPrefix(source)
                     val ready = refreshed >= targetBytes + roomAhead ||
                         (source.sizeBytes > 0L && refreshed >= source.sizeBytes)
                     if (!ready) {
-                        gestureHudText = "Caching sequentially — seekable up to ${formatDuration(
-                            if (source.sizeBytes > 0L) (durationMs * refreshed / source.sizeBytes).coerceIn(0L, durationMs) else 0L
-                        )} so far"
+                        gestureHudText = "Caching sequentially — seekable up to ${formatDuration(seekableMsFor(refreshed))} so far"
                     }
                     return@gate ready
                 }
@@ -12469,12 +12470,14 @@ internal fun HeroVideoPlayerScreen(
             }
             engine.isSequentialOnlySource = { repository.isSequentialOnly(source) }
             engine.onReadablePrefixBytes = { repository.readablePrefixBytes(source) }
+            engine.onCachedCueTable = { repository.cachedCueTableFor(source) }
             onDispose {
                 engine.onStreamPosition = null
                 engine.onCloudSeek = null
                 engine.onAwaitReadableBytes = null
                 engine.isSequentialOnlySource = null
                 engine.onReadablePrefixBytes = null
+                engine.onCachedCueTable = null
                 watcher.cancel()
             }
         }

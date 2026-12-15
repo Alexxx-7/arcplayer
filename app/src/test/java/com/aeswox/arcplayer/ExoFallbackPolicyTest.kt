@@ -123,5 +123,59 @@ class ExoFallbackPolicyTest {
                 isWholeFileOnDisk = true
             )
         )
+        assertTrue(
+            ExoFallbackPolicy.isStrictUnsupportedError(
+                errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
+                hasPaintedFirstFrame = false,
+                isWholeFileOnDisk = true,
+                isDav1dDecoderError = true
+            )
+        )
+        assertFalse(
+            ExoFallbackPolicy.isStrictUnsupportedError(
+                errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
+                hasPaintedFirstFrame = true,
+                isWholeFileOnDisk = true,
+                isDav1dDecoderError = true
+            )
+        )
+    }
+
+    @Test
+    fun shouldPreferInProcessDav1d_returnsTrueForSoftwareOnlyAv1WhenDav1dAvailable() {
+        assertTrue(
+            ExoAv1RoutingPolicy.shouldPreferInProcessDav1d(
+                dav1dAvailable = true,
+                av1DecoderHardwareFlags = listOf(false, false)
+            )
+        )
+        assertTrue(
+            ExoAv1RoutingPolicy.shouldPreferInProcessDav1d(
+                dav1dAvailable = true,
+                av1DecoderHardwareFlags = emptyList()
+            )
+        )
+    }
+
+    @Test
+    fun shouldPreferInProcessDav1d_returnsFalseWhenHardwareAv1ExistsOrDav1dUnavailable() {
+        assertFalse(
+            ExoAv1RoutingPolicy.shouldPreferInProcessDav1d(
+                dav1dAvailable = true,
+                av1DecoderHardwareFlags = listOf(true)
+            )
+        )
+        assertFalse(
+            ExoAv1RoutingPolicy.shouldPreferInProcessDav1d(
+                dav1dAvailable = true,
+                av1DecoderHardwareFlags = listOf(false, true)
+            )
+        )
+        assertFalse(
+            ExoAv1RoutingPolicy.shouldPreferInProcessDav1d(
+                dav1dAvailable = false,
+                av1DecoderHardwareFlags = listOf(false)
+            )
+        )
     }
 }

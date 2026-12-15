@@ -115,6 +115,52 @@ class MkvSeekIndexTest {
         assertTrue(MkvSeekIndex.readCueTable(cues, layout) == null || MkvSeekIndex.readCueTable(cues, layout)!!.isEmpty)
     }
 
+    @Test
+    fun `chained secondary seek head resolves cues offset and parses cue table`() {
+        val secondarySeekHeadRel = 500_000L
+        val cuesRel = 450_000L
+        val head = MkvSeekIndex.ElementBuilder().apply {
+            container(0x1A45DFA3L) { uint(0x42F7L, 1L) }
+            container(0x18538067L) {
+                container(0x114D9B74L) {
+                    container(0x4DBBL) {
+                        raw(0x53ABL, fourBytes(0x114D9B74L))
+                        raw(0x53ACL, fourBytes(secondarySeekHeadRel))
+                    }
+                }
+                container(0x1549A966L) {
+                    uint(0x2AD7B1L, 1_000_000L)
+                }
+                container(0x1F43B675L) { uint(0xE7L, 0L) }
+            }
+        }.toByteArray()
+
+        val initialLayout = MkvSeekIndex.readLayout(head)
+            ?: return fail("expected layout pointing to secondary seek head")
+        assertTrue(!initialLayout.hasDirectCues)
+        assertTrue(initialLayout.hasSecondarySeekHead)
+        assertEquals(initialLayout.segmentDataStart + secondarySeekHeadRel, initialLayout.secondarySeekHeadOffset)
+
+        val secondarySeekHeadBytes = MkvSeekIndex.ElementBuilder().apply {
+            container(0x114D9B74L) {
+                container(0x4DBBL) {
+                    raw(0x53ABL, fourBytes(0x1C53BB6BL))
+                    raw(0x53ACL, fourBytes(cuesRel))
+                }
+            }
+        }.toByteArray()
+
+        val resolvedLayout = MkvSeekIndex.readCuesOffsetFromSeekHead(secondarySeekHeadBytes, initialLayout)
+            ?: return fail("expected cues offset from secondary seek head")
+        assertTrue(resolvedLayout.hasDirectCues)
+        assertEquals(resolvedLayout.segmentDataStart + cuesRel, resolvedLayout.cuesOffset)
+
+        val cues = cueTable(0L to 0L, 60_000L to 100_000L, 120_000L to 250_000L)
+        val table = MkvSeekIndex.readCueTable(cues, resolvedLayout) ?: return fail("expected cue table")
+        assertEquals(3, table.timesMs.size)
+        assertEquals(resolvedLayout.segmentDataStart + 100_000L, table.clusterBytes[1])
+    }
+
     /** EBML header, then a segment whose seek head and info name the cue table and the scale. */
     private fun file(cuesRelative: Long, timecodeScale: Long = 1_000_000L): ByteArray {
         val head = MkvSeekIndex.ElementBuilder()

@@ -6,6 +6,14 @@
 -keep class androidx.media3.decoder.ffmpeg.** { *; }
 -dontwarn androidx.media3.decoder.ffmpeg.**
 
+# Keep Media3 AV1 (libdav1d) decoder and JNI-accessed buffer members in R8 release builds
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+-keep class androidx.media3.decoder.VideoDecoderOutputBuffer { *; }
+-keep class androidx.media3.decoder.DecoderInputBuffer { *; }
+-keep class androidx.media3.decoder.av1.** { *; }
+
 # TDLib's native half resolves org.drinkless.tdlib.TdApi and its generated members by name through
 # JNI. R8 renaming or stripping them is fatal before any Java reaches the catch: the release build
 # dies on the splash with "Can't find class [org/drinkless/tdlib/TdApi]".
