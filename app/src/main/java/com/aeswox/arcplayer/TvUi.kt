@@ -70,8 +70,27 @@ internal fun Context.isTelevision(): Boolean =
  */
 internal enum class TvShellMode { TELEVISION, EXPANDED_TOUCH }
 
+/**
+ * When true, tablets and other large touch screens keep the phone's Frosted Jelly home screen
+ * instead of switching to the expanded (TV-style) shell. Television is unaffected.
+ */
+internal const val USE_PHONE_UI_ON_LARGE_SCREENS = true
+
 internal fun expandedShellMode(maxWidth: androidx.compose.ui.unit.Dp, maxHeight: androidx.compose.ui.unit.Dp): TvShellMode? =
-    if (maxWidth >= 600.dp && maxHeight >= 480.dp) TvShellMode.EXPANDED_TOUCH else null
+    if (USE_PHONE_UI_ON_LARGE_SCREENS) null
+    else if (maxWidth >= 600.dp && maxHeight >= 480.dp) TvShellMode.EXPANDED_TOUCH else null
+
+/**
+ * Grid column count for the phone UI on wider screens. [base] is the phone's own choice (2-4 per
+ * ~400 dp of width); a tablet gets proportionally more columns so poster cards keep roughly the
+ * same size instead of stretching across the screen.
+ */
+@androidx.compose.runtime.Composable
+internal fun responsiveGridColumns(base: Int): Int {
+    val widthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    if (widthDp < 600) return base
+    return Math.round(base * widthDp / 400f).coerceIn(base, 12)
+}
 
 internal object TvColors {    val Background = Color(0xFF000000)
     val Panel = Color(0xFF141414)

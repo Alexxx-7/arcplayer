@@ -3436,7 +3436,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                                 ) {
                                                     VideoGridContent(
                                                         videos = folderVideos,
-                                                        columns = prefsStore.gridColumns,
+                                                        columns = responsiveGridColumns(prefsStore.gridColumns),
                                                         gridState = openedFolderGridState,
                                                         header = {
                                                             BrowserHeading(
@@ -3473,7 +3473,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                         } else {
                                             FolderGridContent(
                                                 folders = filteredFolders,
-                                                columns = prefsStore.gridColumns,
+                                                columns = responsiveGridColumns(prefsStore.gridColumns),
                                                 gridState = foldersGridState,
                                                 header = {
                                                     BrowserHeading(
@@ -3510,7 +3510,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                     }
                                     VideoGridContent(
                                         videos = sortedFilteredAllVideos,
-                                        columns = prefsStore.gridColumns,
+                                        columns = responsiveGridColumns(prefsStore.gridColumns),
                                         gridState = allVideosGridState,
                                         header = {
                                             BrowserHeading(
@@ -3548,7 +3548,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                         repository = cloudRepository,
                                         prefsStore = prefsStore,
                                         allVideos = library.videos,
-                                        columns = prefsStore.gridColumns,
+                                        columns = responsiveGridColumns(prefsStore.gridColumns),
                                         gridState = activeGridState,
                                         topPadding = browserTopPadding,
                                         bottomPadding = bottomContentPad,
@@ -9492,7 +9492,7 @@ private fun PersonPage(
                 Modifier.fillMaxSize()
             }
             LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
+                columns = GridCells.Fixed(responsiveGridColumns(3)),
                 state = gridState,
                 userScrollEnabled = !isMorphClosing,
                 modifier = gridScrollModifier,
